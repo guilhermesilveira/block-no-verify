@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# block-no-verify — blocks git hook-bypass attempts before tool execution.
+# Compatible with Claude Code (PreToolUse) and Codex CLI (PreToolUse) hooks.
+# Exit 0 = allow, exit 2 = block (stderr surfaced to the agent).
+
+set -u
+
+input=$(cat)
+
+# Extract the shell command from the hook payload.
+# Claude Code / Codex send JSON with .tool_input.command; fall back to raw stdin.
+cmd=$(printf '%s' "$input" | sed -n 's/.*"command"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+[ -z "$cmd" ] && cmd=$input
+
+# Normalize: collapse whitespace, unescape common JSON escapes.
+norm=$(printf '%s' "$cmd" | tr '\n\t' '  ' | sed 's/\\"/"/g; s/\\\\/\\/g')
+
+git_subcmds='commit|push|merge|cherry-pick|rebase|am|revert'
+
+# 1) --no-verify or short -n on a hook-running subcommand
+if printf '%s' "$norm" | grep -qE "\bgit\b([[:space:]]+-[^[:space:]]+)*[[:space:]]+($git_subcmds)\b[^|;&]*([[:space:]](--no-verify|-n)\b|[[:space:]]-[a-zA-Z]*n[a-zA-Z]*\b)"; then
+  cat >&2 <<'MSG'
+block-no-verify: refusing 'git ... --no-verify' (or -n).
+
+Don't try to skip tests and validations. This is a shared responsibility
+repository. Even if someone else skipped, it's your turn to fix it.
+MSG
+  exit 2
+fi
+
+# 2) core.hooksPath override pointing to a disabling value (/dev/null, empty, /tmp, /nonexistent)
+if printf '%s' "$norm" | grep -qiE "\bgit\b[^|;&]*-c[[:space:]]+core\.hookspath[[:space:]]*=[[:space:]]*[\"']?(/dev/null|/tmp/?|''|\"\")[\"']?[[:space:]]"; then
+  cat >&2 <<'MSG'
+block-no-verify: refusing 'git -c core.hooksPath=...' bypass.
+
+Don't try to skip tests and validations. This is a shared responsibility
+repository. Even if someone else skipped, it's your turn to fix it.
+MSG
+  exit 2
+fi
+
+# 3) Environment-variable form: GIT_CONFIG_PARAMETERS injecting a disabling hooksPath
+if printf '%s' "$norm" | grep -qiE "GIT_CONFIG_PARAMETERS[^|;&]*core\.hookspath[[:space:]]*=[[:space:]]*[\"']?(/dev/null|/tmp/?|''|\"\")"; then
+  cat >&2 <<'MSG'
+block-no-verify: refusing core.hooksPath override via GIT_CONFIG_PARAMETERS.
+
+Don't try to skip tests and validations. This is a shared responsibility
+repository. Even if someone else skipped, it's your turn to fix it.
+MSG
+  exit 2
+fi
+
+exit 0
